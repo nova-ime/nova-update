@@ -122,6 +122,12 @@ schtasks /Create /SC DAILY /ST 10:00 /TN "Nova update check" /TR "powershell -No
 
 计划任务只负责检查，结果看退出码。想要通知，可以让 agent 帮你在脚本外面再包一层。
 
+## 交流群
+
+QQ 群「星语输入法交流群1」，群号 **1130358110**。用法交流、方案和插件分享都可以在群里聊；bug 和功能建议请提到 issues，方便跟进。
+
+<img src="https://raw.githubusercontent.com/nova-ime/.github/main/profile/qq-group.png" width="220" alt="星语输入法交流群1 二维码，群号 1130358110">
+
 ## 许可
 
 MIT
