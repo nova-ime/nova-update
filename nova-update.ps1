@@ -3,6 +3,7 @@
 # Nova 本身不联网。这个脚本由你自己（或你的 agent）运行，用来检查、下载、安装新版本。
 # 它只访问 GitHub：
 #   https://api.github.com/repos/nova-ime/nova-windows/releases/latest   读最新版本号和下载地址
+#   https://api.github.com/repos/nova-ime/nova-windows/releases          （只在 -Beta 时）读最近的版本列表
 #   https://github.com/nova-ime/nova-windows/releases/download/...       下载安装包和 SHA256SUMS
 #   （GitHub 会把下载跳转到 release-assets.githubusercontent.com 或 objects.githubusercontent.com）
 # 不发送任何统计信息，不读你的词库和设置。
@@ -17,9 +18,11 @@
 #   -Json    在标准输出打印一行 JSON，方便 agent 读
 #   -Force   已是最新也照样下载、安装（用于重装）
 #   -Silent  install 时静默安装（安装程序的 /S，沿用上次选的输入方式）
+#   -Beta    也考虑测试版（GitHub 上标成 prerelease 的版本），在全部版本里取版本号最高的那个。
+#            不加时只看正式版，行为和以前一样
 param(
   [ValidateSet('check', 'download', 'install')][string]$Command = 'check',
-  [switch]$Json, [switch]$Force, [switch]$Silent
+  [switch]$Json, [switch]$Force, [switch]$Silent, [switch]$Beta
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -39,10 +42,33 @@ function Fail($msg) {
   else { Write-Host "错误：$msg" -ForegroundColor Red }
   exit 1
 }
-function Get-Ver($s) {
-  $parts = @(($s -replace '^v', '') -split '\.' | ForEach-Object { [int]$_ })
-  while ($parts.Count -lt 4) { $parts += 0 }
-  return [version]::new($parts[0], $parts[1], $parts[2], $parts[3])
+# 版本号：数字.数字… 后面可以跟 -alpha.N、-beta.N、-rc.N（测试版）。
+# Compare-Ver a b 返回 -1 / 0 / 1。先逐段比数字（少的段当 0）；数字一样时
+# alpha < beta < rc < 正式版，再比序号：1.1.0-beta.2 < 1.1.0-rc.1 < 1.1.0 < 1.1.0.1。
+# 和 nova-update.sh、Nova 里的版本比较一样。
+function Split-Ver($s) {
+  $s = $s -replace '^v', ''
+  $core, $pre = $s -split '-', 2
+  $nums = @($core -split '\.' | ForEach-Object { [long]$_ })
+  $rank = 3; $n = 0
+  if ($pre) {
+    if ($pre -match '^(alpha|beta|rc)\.?(\d*)$') {
+      $rank = @{ alpha = 0; beta = 1; rc = 2 }[$Matches[1]]
+      if ($Matches[2]) { $n = [long]$Matches[2] }
+    }
+  }
+  return @{ nums = $nums; rank = $rank; n = $n }
+}
+function Compare-Ver($a, $b) {
+  $x = Split-Ver $a; $y = Split-Ver $b
+  $len = [Math]::Max($x.nums.Count, $y.nums.Count)
+  for ($i = 0; $i -lt $len; $i++) {
+    $p = if ($i -lt $x.nums.Count) { $x.nums[$i] } else { 0 }
+    $q = if ($i -lt $y.nums.Count) { $y.nums[$i] } else { 0 }
+    if ($p -ne $q) { return [Math]::Sign($p - $q) }
+  }
+  if ($x.rank -ne $y.rank) { return [Math]::Sign($x.rank - $y.rank) }
+  return [Math]::Sign($x.n - $y.n)
 }
 
 # 已安装的版本：安装程序写在卸载信息里，32 位和 64 位注册表视图都查。
@@ -52,21 +78,39 @@ foreach ($key in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Nova
   if ($v) { $state.installed = $v; break }
 }
 
-try {
-  $rel = Invoke-RestMethod -UseBasicParsing -Headers @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'nova-update' } `
-    -Uri "https://api.github.com/repos/$Repo/releases/latest"
-} catch { Fail "读不到 GitHub 上的最新版本：$($_.Exception.Message)" }
+$VerPattern = '^v?\d+(\.\d+)*(-(alpha|beta|rc)\.?\d*)?$'
+$Headers = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'nova-update' }
+if ($Beta) {
+  # 在最近的版本里取号码最高的（按 Compare-Ver）：1.1.0-beta.3 之后出了 1.1.0 就拿 1.1.0。
+  try {
+    $all = Invoke-RestMethod -UseBasicParsing -Headers $Headers -Uri "https://api.github.com/repos/$Repo/releases?per_page=30"
+  } catch { Fail "读不到 GitHub 上的版本列表：$($_.Exception.Message)" }
+  $rel = $null
+  foreach ($r in @($all)) {
+    $t = $r.tag_name -replace '^v', ''
+    if ($r.draft -or $t -notmatch $VerPattern) { continue }
+    if (-not $rel -or (Compare-Ver $t $rel.tag_name) -gt 0) { $rel = $r }
+  }
+  if (-not $rel) { Fail 'GitHub 上没有可用的版本' }
+} else {
+  try {
+    $rel = Invoke-RestMethod -UseBasicParsing -Headers $Headers -Uri "https://api.github.com/repos/$Repo/releases/latest"
+  } catch { Fail "读不到 GitHub 上的最新版本：$($_.Exception.Message)" }
+}
 $state.latest = $rel.tag_name -replace '^v', ''
 $state.url = $rel.html_url
 if (-not $state.latest) { Fail 'GitHub 返回的数据里没有版本号' }
+if ($state.latest -notmatch $VerPattern) { Fail "看不懂的版本号：$($state.latest)" }
+if ($state.installed -and $state.installed -notmatch $VerPattern) { $state.installed = '' }
+$channel = if ($rel.prerelease) { '测试版' } else { '正式版' }
 
 $exe = $rel.assets | Where-Object { $_.name -like 'Nova-*-installer.exe' } | Select-Object -First 1
 $sums = $rel.assets | Where-Object { $_.name -eq 'SHA256SUMS' } | Select-Object -First 1
 
-if ($state.installed) { Say "已安装：$($state.installed)  最新：$($state.latest)" }
+if ($state.installed) { Say "已安装：$($state.installed)  最新：$($state.latest)（$channel）" }
 else { Say "本机没有安装 Nova。最新版本：$($state.latest)" }
 
-if ($state.installed -and -not $Force -and (Get-Ver $state.latest) -le (Get-Ver $state.installed)) {
+if ($state.installed -and -not $Force -and (Compare-Ver $state.latest $state.installed) -le 0) {
   Say '已是最新版本。'; Emit 'up-to-date'; exit 0
 }
 if ($Command -eq 'check') { Say "有新版本：$($state.url)"; Emit 'update-available'; exit 10 }

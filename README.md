@@ -49,6 +49,7 @@ powershell -ExecutionPolicy Bypass -File nova-update.ps1 install     # 下载、
 |---|---|
 | `--json`（Windows：`-Json`） | 在标准输出打印一行 JSON，方便程序或 agent 读 |
 | `--force`（`-Force`） | 已经是最新版本也照样下载、安装，用于重装 |
+| `--beta`（`-Beta`） | 也接收测试版（版本号形如 `1.0.6.3-beta.2`，GitHub 上标为 prerelease）。加了以后在最近的版本里选最新的一个，正式版也算：`1.0.6.3-beta.2` 早于 `1.0.6.3`。不加就只看正式版 |
 | `-Silent`（只有 Windows） | 静默安装，沿用上次选的输入方式 |
 
 退出码：

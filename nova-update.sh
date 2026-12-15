@@ -4,6 +4,7 @@
 # Nova 本身不联网。这个脚本由你自己（或你的 agent）运行，用来检查、下载、安装新版本。
 # 它只访问 GitHub：
 #   https://api.github.com/repos/nova-ime/nova-macos/releases/latest   读最新版本号和下载地址
+#   https://api.github.com/repos/nova-ime/nova-macos/releases          （只在 --beta 时）读最近的版本列表
 #   https://github.com/nova-ime/nova-macos/releases/download/...       下载安装包和 SHA256SUMS
 #   （GitHub 会把下载跳转到 release-assets.githubusercontent.com 或 objects.githubusercontent.com）
 # 不发送任何统计信息，不读你的词库和设置。
@@ -14,6 +15,8 @@
 #   nova-update.sh install        download 之后打开安装包；以 root 运行时直接用 installer 安装
 #   加 --json：在标准输出打印一行 JSON，方便 agent 读
 #   加 --force：已是最新也照样下载、安装（用于重装）
+#   加 --beta：也考虑测试版（GitHub 上标成 prerelease 的版本），在全部版本里取版本号最高的那个。
+#              不加时只看正式版，行为和以前一样
 set -euo pipefail
 
 REPO="nova-ime/nova-macos"
@@ -21,13 +24,14 @@ APP="/Library/Input Methods/NovaSquirrel.app"
 TEAM_ID="26H6NRHWR6"   # Nova 安装包的 Developer ID Installer 证书所属团队
 DEST="${NOVA_UPDATE_DIR:-$HOME/Downloads}"
 
-cmd="check"; json=0; force=0
+cmd="check"; json=0; force=0; beta=0
 for a in "$@"; do
   case "$a" in
     check|download|install) cmd="$a" ;;
     --json) json=1 ;;
     --force) force=1 ;;
-    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --beta) beta=1 ;;
+    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数：$a" >&2; exit 1 ;;
   esac
 done
@@ -43,27 +47,65 @@ emit() {  # emit 状态 [文件]
     "$1" "$installed" "$latest" "$page" "${2:-}"
 }
 
-# 版本号逐段按数字比较：newer a b 为真表示 a 比 b 新。
+# 版本号：数字.数字… 后面可以跟 -alpha.N、-beta.N、-rc.N（测试版）。
+VER_RE='^[0-9]+(\.[0-9]+)*(-(alpha|beta|rc)(\.?[0-9]+)?)?$'
+# newer a b 为真表示 a 比 b 新。先逐段比数字（少的段当 0）；数字一样时
+# alpha < beta < rc < 正式版，再比后面的序号：1.0.6.3-beta.2 < 1.1.0-rc.1 < 1.1.0 < 1.1.0.1。
+# 和 Nova 里的 NovaPluginCheck.compareVersions、nova-update.ps1 一样。
 newer() {
-  local IFS=.; local -a x=($1) y=($2); local i
+  local a=${1#v} b=${2#v} pa="" pb="" ra=3 rb=3 na=0 nb=0
+  case "$a" in *-*) pa=${a#*-}; a=${a%%-*} ;; esac
+  case "$b" in *-*) pb=${b#*-}; b=${b%%-*} ;; esac
+  local IFS=.; local -a x=($a) y=($b); local i
   for ((i = 0; i < ${#x[@]} || i < ${#y[@]}; i++)); do
     local p=${x[i]:-0} q=${y[i]:-0}
     ((10#$p > 10#$q)) && return 0
     ((10#$p < 10#$q)) && return 1
   done
-  return 1
+  stage() { case "$1" in alpha*) echo 0 ;; beta*) echo 1 ;; rc*) echo 2 ;; *) echo 3 ;; esac; }
+  num() { local d=${1//[!0-9]/}; echo $((10#${d:-0})); }
+  [ -n "$pa" ] && { ra=$(stage "$pa"); na=$(num "$pa"); }
+  [ -n "$pb" ] && { rb=$(stage "$pb"); nb=$(num "$pb"); }
+  ((ra > rb)) && return 0
+  ((ra < rb)) && return 1
+  ((na > nb))
 }
 
 installed=""
-[ -f "$APP/Contents/Info.plist" ] && installed=$(/usr/libexec/PlistBuddy -c "Print CFBundleVersion" "$APP/Contents/Info.plist" 2>/dev/null || true)
+if [ -f "$APP/Contents/Info.plist" ]; then
+  installed=$(/usr/libexec/PlistBuddy -c "Print CFBundleVersion" "$APP/Contents/Info.plist" 2>/dev/null || true)
+  # 测试版：CFBundleVersion 只放数字部分（1.1.0），后缀在 NovaPrerelease（beta.2）
+  pre=$(/usr/libexec/PlistBuddy -c "Print NovaPrerelease" "$APP/Contents/Info.plist" 2>/dev/null || true)
+  [ -n "$installed" ] && [ -n "$pre" ] && installed="$installed-$pre"
+fi
 
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-curl -fsSL --proto '=https' -H "Accept: application/vnd.github+json" \
-  "https://api.github.com/repos/$REPO/releases/latest" -o "$tmp/release.json" || fail "读不到 GitHub 上的最新版本"
+if [ "$beta" = 1 ]; then
+  # 在最近的版本里取号码最高的（按 newer 的规则）：1.1.0-beta.3 之后出了 1.1.0 就拿 1.1.0。
+  curl -fsSL --proto '=https' -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/$REPO/releases?per_page=30" -o "$tmp/releases.json" || fail "读不到 GitHub 上的版本列表"
+  best=""; best_i=""
+  # plutil 取不到顶层数组的长度，逐个往后读，读不到 tag_name 就是到头了
+  for ((i = 0; i < 100; i++)); do
+    t=$(plutil -extract "$i.tag_name" raw -o - "$tmp/releases.json" 2>/dev/null) || break
+    t=${t#v}
+    [ "$(plutil -extract "$i.draft" raw -o - "$tmp/releases.json" 2>/dev/null)" = true ] && continue
+    [[ "$t" =~ $VER_RE ]] || continue
+    if [ -z "$best" ] || newer "$t" "$best"; then best=$t; best_i=$i; fi
+  done
+  [ -n "$best_i" ] || fail "GitHub 上没有可用的版本"
+  plutil -extract "$best_i" json -o "$tmp/release.json" "$tmp/releases.json" || fail "读不到版本 $best 的信息"
+else
+  curl -fsSL --proto '=https' -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/$REPO/releases/latest" -o "$tmp/release.json" || fail "读不到 GitHub 上的最新版本"
+fi
 
 get() { plutil -extract "$1" raw -o - "$tmp/release.json" 2>/dev/null || true; }
 tag=$(get tag_name); latest=${tag#v}; page=$(get html_url)
 [ -n "$latest" ] || fail "GitHub 返回的数据里没有版本号"
+[[ "$latest" =~ $VER_RE ]] || fail "看不懂的版本号：$latest"
+[[ -z "$installed" || "$installed" =~ $VER_RE ]] || installed=""
+channel=正式版; [ "$(get prerelease)" = true ] && channel=测试版
 
 pkg_name=""; pkg_url=""; sums_url=""
 n=$(plutil -extract assets raw -o - "$tmp/release.json" 2>/dev/null || echo 0)
@@ -76,7 +118,7 @@ for ((i = 0; i < n; i++)); do
 done
 
 if [ -z "$installed" ]; then say "本机没有安装 Nova。最新版本：$latest"
-else say "已安装：$installed  最新：$latest"; fi
+else say "已安装：$installed  最新：$latest（$channel）"; fi
 
 if [ -n "$installed" ] && ! newer "$latest" "$installed" && [ "$force" = 0 ]; then
   say "已是最新版本。"; emit up-to-date; exit 0
